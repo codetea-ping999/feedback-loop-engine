@@ -81,12 +81,50 @@ class IncompatibleCatalogError(RuntimeError):
     """
 
 
+MAX_TITLE_LENGTH = 512
+
+ACTIONS = ("click", "like", "skip")
+DEFAULT_ACTION_WEIGHTS: dict[str, float] = {"click": 2, "like": 3, "skip": -2}
+"""How much each explicit action moves interests. Callers map their own domain
+actions onto these three (e.g. a promote as ``like``, a reuse as ``click``)."""
+
+
 @dataclass(frozen=True)
-class Video:
+class Item:
+    """A recommendable catalog entry (a video in the demo, any asset elsewhere)."""
+
     id: str
     title: str
     category: str
     published_at: float
+
+
+Video = Item
+"""Backwards-compatible name from Phase 1."""
+
+
+def validate_item(item: Item) -> Item:
+    """Check one catalog entry against the same contract the API enforces."""
+    validate_id(item.id, "item id")
+    validate_id(item.category, "category")
+    if not isinstance(item.title, str) or len(item.title) > MAX_TITLE_LENGTH:
+        raise ValueError(f"title must be a string of at most {MAX_TITLE_LENGTH} characters")
+    if not math.isfinite(item.published_at):
+        raise ValueError("published_at must be a finite timestamp")
+    return item
+
+
+def resolve_action_weights(weights: dict[str, float] | None) -> dict[str, float]:
+    """Merge overrides onto the defaults; reject unknown actions and bad numbers."""
+    if not weights:
+        return dict(DEFAULT_ACTION_WEIGHTS)
+    unknown = set(weights) - set(ACTIONS)
+    if unknown:
+        raise ValueError(f"Unknown action(s) {sorted(unknown)}; expected {list(ACTIONS)}")
+    merged = {**DEFAULT_ACTION_WEIGHTS, **weights}
+    if not all(math.isfinite(value) for value in merged.values()):
+        raise ValueError("Action weights must be finite numbers")
+    return merged
 
 
 @dataclass(frozen=True)
@@ -200,10 +238,39 @@ class Store:
                 [(v.id, v.title, v.category, v.published_at) for v in videos],
             )
 
-    def videos(self) -> list[Video]:
+    def upsert_items(self, items: list[Item]) -> dict[str, int]:
+        """Insert new items and update changed ones; unchanged items are left alone.
+
+        Every item is validated before anything is written, so a bad entry
+        rejects the whole call instead of leaving a partial catalog.
+        """
+        ids = [validate_item(item).id for item in items]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Item IDs must be unique within one call")
+        inserted = updated = 0
+        with self._connect(immediate=True) as con:
+            for item in items:
+                row = con.execute(
+                    "SELECT title, category, published_at FROM videos WHERE id=?", (item.id,)
+                ).fetchone()
+                values = (item.title, item.category, item.published_at)
+                if row is None:
+                    con.execute("INSERT INTO videos VALUES (?, ?, ?, ?)", (item.id, *values))
+                    inserted += 1
+                elif tuple(row) != values:
+                    con.execute(
+                        "UPDATE videos SET title=?, category=?, published_at=? WHERE id=?",
+                        (*values, item.id),
+                    )
+                    updated += 1
+        return {"inserted": inserted, "updated": updated, "unchanged": len(items) - inserted - updated}
+
+    def items(self) -> list[Item]:
         with self._connect() as con:
             rows = con.execute("SELECT * FROM videos ORDER BY id").fetchall()
-        return [Video(**dict(row)) for row in rows]
+        return [Item(**dict(row)) for row in rows]
+
+    videos = items
 
     def events(self) -> list[Event]:
         with self._connect() as con:
@@ -290,14 +357,17 @@ def rank(
     k: int = 10,
     now: float | None = None,
     max_per_category: int = 2,
+    action_weights: dict[str, float] | None = None,
 ) -> list[Recommendation]:
     """Explainable baseline: preference + globally observed actions + freshness.
 
     Explicit actions affect interests; impressions alone do not imply interest.
     A deterministic category cap is used as a diversification first pass.
+    ``action_weights`` overrides DEFAULT_ACTION_WEIGHTS per action.
     """
     if k < 1:
         raise ValueError("k must be positive")
+    weights = resolve_action_weights(action_weights)
     if now is None:
         now = time.time()
     prefs: Counter[str] = Counter()
@@ -307,7 +377,7 @@ def rank(
     for event in events:
         if event.video_id not in category_of:
             continue
-        weight = {"click": 2, "like": 3, "skip": -2}.get(event.action, 0)
+        weight = weights.get(event.action, 0)
         if weight > 0:
             popularity[event.video_id] += weight
         if event.user_id == user_id and weight:
@@ -335,7 +405,12 @@ def rank(
     return results[:k]
 
 
-def evaluate_temporal(videos: list[Video], events: list[Event], k: int = 5) -> dict:
+def evaluate_temporal(
+    videos: list[Item],
+    events: list[Event],
+    k: int = 5,
+    action_weights: dict[str, float] | None = None,
+) -> dict:
     """Single global chronological split; use training events only for scoring.
 
     Holdout positives are observed interactions, not unbiased relevance labels.
@@ -365,7 +440,7 @@ def evaluate_temporal(videos: list[Video], events: list[Event], k: int = 5) -> d
     for user_id, truth in sorted(relevant.items()):
         if not truth:
             continue
-        predicted = rank(catalog, train, user_id, k=k, now=cutoff)
+        predicted = rank(catalog, train, user_id, k=k, now=cutoff, action_weights=action_weights)
         ids = [item.video_id for item in predicted]
         recommended.update(ids)
         recalls.append(len(set(ids) & truth) / len(truth))
