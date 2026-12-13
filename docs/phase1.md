@@ -13,14 +13,14 @@ Impression and feedback writes take SQLite's write lock (`BEGIN IMMEDIATE`) befo
 
 ### ID contract
 
-User and video IDs are 1 to 128 characters (`engine.MAX_ID_LENGTH`). The Store and the HTTP API enforce the same limit, so every video that can be recommended can also be logged as an impression and feedback. IDs outside the limit are rejected with an explicit error; they are never truncated or silently dropped.
+User and video IDs are 1 to 128 characters (`engine.MAX_ID_LENGTH`) and must not contain NUL (SQLite text functions stop at it). The Store and the HTTP API enforce the same limit, so every video that can be recommended can also be logged as an impression and feedback. IDs outside the limit are rejected with an explicit error; they are never truncated or silently dropped.
 
 - `Store.put_videos` and `Store.create_batch` raise `ValueError` for a non-conforming ID.
 - Opening a database that already holds a non-conforming video ID raises `IncompatibleCatalogError` with the count. The database is left unchanged. Re-import those videos with conforming IDs into a new database.
 
 ### Concurrency and backups
 
-WAL lets readers run while one writer commits; it does not allow two writers at once. Writers still queue on SQLite's lock (10 s busy timeout), and the database must stay on a local disk, not a network share. Existing databases switch to WAL the first time they are opened, keeping their data. While the database is open, back it up with SQLite's online backup (`sqlite3 feedback_loop.sqlite3 ".backup backup.sqlite3"` or Python's `Connection.backup`), not by copying the `.sqlite3` file alone, which can miss commits still in the `-wal` file.
+WAL lets readers run while one writer commits; it does not allow two writers at once. Writers still queue on SQLite's lock (10 s busy timeout), and the database must stay on a local disk, not a network share. Existing databases switch to WAL the first time they are opened, keeping their data; the switch retries while another worker holds the lock, so several workers can start at once. While the database is open, back it up with SQLite's online backup (`sqlite3 feedback_loop.sqlite3 ".backup backup.sqlite3"` or Python's `Connection.backup`), not by copying the `.sqlite3` file alone, which can miss commits still in the `-wal` file.
 
 ## Baseline and evaluation
 

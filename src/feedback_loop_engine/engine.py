@@ -21,10 +21,35 @@ def default_db_path() -> str:
 
 
 def validate_id(value: str, field: str) -> str:
-    """Reject IDs the API could not accept back, instead of truncating them."""
+    """Reject IDs the API could not accept back, instead of truncating them.
+
+    NUL is rejected too: SQLite's text functions stop at it, so such an ID would
+    be measured and compared differently inside and outside the database.
+    """
     if not isinstance(value, str) or not 1 <= len(value) <= MAX_ID_LENGTH:
         raise ValueError(f"{field} must be a string of 1 to {MAX_ID_LENGTH} characters")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL characters")
     return value
+
+
+def _enable_wal(con: sqlite3.Connection, attempts: int = 50) -> None:
+    """Switch to WAL, retrying while another process or thread holds the lock.
+
+    Changing the journal mode needs an exclusive lock and does not always wait
+    on the busy timeout, so several workers opening a new database at once can
+    otherwise fail with "database is locked".
+    """
+    for attempt in range(attempts):
+        try:
+            if con.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                return
+            con.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(0.02 * (attempt + 1))
 
 
 class IncompatibleCatalogError(RuntimeError):
@@ -74,7 +99,7 @@ class Store:
         try:
             # WAL lets API readers proceed while a feedback write holds the lock.
             # It must be set outside a transaction, so schema setup bypasses _connect.
-            con.execute("PRAGMA journal_mode = WAL")
+            _enable_wal(con)
             con.executescript(
                 """
                 PRAGMA foreign_keys = ON;
@@ -111,16 +136,20 @@ class Store:
                 CREATE INDEX IF NOT EXISTS ix_events_user ON events(user_id);
                 """
             )
-            invalid = con.execute(
-                "SELECT COUNT(*) FROM videos WHERE length(id) < 1 OR length(id) > ?",
-                (MAX_ID_LENGTH,),
-            ).fetchone()[0]
+            # Checked in Python with validate_id, so opening applies exactly the
+            # rule that put_videos and the API apply (SQLite's length() differs).
+            invalid = 0
+            for (video_id,) in con.execute("SELECT id FROM videos"):
+                try:
+                    validate_id(video_id, "video id")
+                except ValueError:
+                    invalid += 1
         finally:
             con.close()
         if invalid:
             raise IncompatibleCatalogError(
-                f"{self.db_path} has {invalid} video ID(s) outside 1-{MAX_ID_LENGTH} "
-                "characters; they could be recommended but never logged. The database was "
+                f"{self.db_path} has {invalid} video ID(s) outside the ID contract "
+                f"(1-{MAX_ID_LENGTH} characters, no NUL); they could be recommended but never logged. The database was "
                 "not changed. Re-import those videos with conforming IDs into a new database."
             )
 

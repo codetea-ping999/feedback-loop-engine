@@ -154,6 +154,37 @@ def test_store_rejects_ids_the_api_cannot_accept(tmp_path, length):
     assert store.videos() == []
 
 
+def test_nul_in_ids_is_rejected_before_storage(tmp_path):
+    path = tmp_path / "nul.sqlite3"
+    store = Store(path)
+    with pytest.raises(ValueError, match="NUL"):
+        store.put_videos([Video("\x00abc", "Bad", "ai", 0)])
+    with pytest.raises(ValueError, match="NUL"):
+        store.create_batch("a\x00b", [])
+    Store(path)  # still reopens
+
+
+def test_concurrent_initialization_of_a_new_database(tmp_path):
+    for trial in range(30):
+        path = tmp_path / f"init-{trial}.sqlite3"
+        barrier = threading.Barrier(8)
+        errors: list[Exception] = []
+
+        def open_store() -> None:
+            barrier.wait()
+            try:
+                Store(path)
+            except Exception as exc:  # noqa: BLE001 - collect any startup failure
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_store) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == []
+
+
 def test_legacy_database_with_nonconforming_ids_fails_loudly(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     Store(path)

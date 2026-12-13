@@ -97,3 +97,4 @@ def test_identifier_lengths_are_bounded(tmp_path):
         "/feedback",
         json={"user_id": "ok", "request_id": "r" * 65, "video_id": "v", "action": "click"},
     ).status_code == 422
+    assert client.post("/recommendations", json={"user_id": "a\u0000b"}).status_code == 422

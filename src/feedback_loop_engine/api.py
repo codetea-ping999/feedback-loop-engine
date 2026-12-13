@@ -6,15 +6,29 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
-from feedback_loop_engine.engine import MAX_ID_LENGTH, Store, default_db_path, rank
+from feedback_loop_engine.engine import (
+    MAX_ID_LENGTH,
+    Store,
+    default_db_path,
+    rank,
+    validate_id,
+)
 
 # Same ID contract as the Store (engine.MAX_ID_LENGTH): every video the Store can
 # hold, and so recommend, can also be sent back as an impression or feedback.
-UserId = Annotated[str, Field(min_length=1, max_length=MAX_ID_LENGTH)]
+UserId = Annotated[
+    str,
+    Field(min_length=1, max_length=MAX_ID_LENGTH),
+    AfterValidator(lambda value: validate_id(value, "user_id")),
+]
 RequestId = Annotated[str, Field(min_length=1, max_length=64)]  # server-issued UUIDs
-VideoId = Annotated[str, Field(min_length=1, max_length=MAX_ID_LENGTH)]
+VideoId = Annotated[
+    str,
+    Field(min_length=1, max_length=MAX_ID_LENGTH),
+    AfterValidator(lambda value: validate_id(value, "video_id")),
+]
 
 
 class RecommendInput(BaseModel):
