@@ -1,7 +1,18 @@
+import sqlite3
+import threading
+
 import pytest
 
 from feedback_loop_engine.demo import seed
-from feedback_loop_engine.engine import Event, Store, Video, evaluate_temporal, rank
+from feedback_loop_engine.engine import (
+    MAX_ID_LENGTH,
+    Event,
+    IncompatibleCatalogError,
+    Store,
+    Video,
+    evaluate_temporal,
+    rank,
+)
 
 
 def test_cold_start_diversifies_and_is_deterministic():
@@ -92,30 +103,82 @@ def test_temporal_evaluation_freezes_catalog_at_cutoff():
     assert result["catalog_coverage_at_k"] == 0.5
 
 
-def test_concurrent_conflicting_feedback_keeps_one_action(tmp_path):
-    import threading
+def _race(store: Store, batch: str, actions: tuple[str, str]) -> list[object]:
+    barrier = threading.Barrier(2)
+    outcomes: list[object] = []
 
+    def submit(action: str) -> None:
+        barrier.wait()
+        try:
+            outcomes.append(store.record_feedback(batch, "alice", "v1", action))
+        except ValueError as exc:
+            outcomes.append(exc)
+
+    threads = [threading.Thread(target=submit, args=(action,)) for action in actions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return outcomes
+
+
+@pytest.mark.parametrize(
+    "actions", [("click", "skip"), ("like", "skip"), ("click", "click"), ("skip", "skip")]
+)
+def test_concurrent_feedback_on_one_impression_stores_one_action(tmp_path, actions):
     for trial in range(10):
         store = Store(tmp_path / f"race-{trial}.sqlite3")
         store.put_videos([Video("v1", "Example", "ai", 100)])
         batch = store.create_batch("alice", rank(store.videos(), [], "alice"))
         store.record_impressions(batch, "alice", ["v1"])
-        barrier = threading.Barrier(2)
-        outcomes: list[object] = []
 
-        def submit(action: str) -> None:
-            barrier.wait()
-            try:
-                outcomes.append(store.record_feedback(batch, "alice", "v1", action))
-            except ValueError as exc:
-                outcomes.append(exc)
+        outcomes = _race(store, batch, actions)
 
-        threads = [threading.Thread(target=submit, args=(a,)) for a in ("click", "skip")]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-        actions = [event.action for event in store.events() if event.action != "impression"]
-        assert len(actions) == 1
+        stored = [event.action for event in store.events() if event.action != "impression"]
+        assert len(stored) == 1 and stored[0] in actions
         assert outcomes.count(True) == 1
+        loser = next(outcome for outcome in outcomes if outcome is not True)
+        if actions[0] == actions[1]:
+            assert loser is False  # idempotent resend
+        else:
+            assert isinstance(loser, ValueError) and "Conflicting" in str(loser)
+
+
+@pytest.mark.parametrize("length", [0, MAX_ID_LENGTH + 1])
+def test_store_rejects_ids_the_api_cannot_accept(tmp_path, length):
+    store = Store(tmp_path / "ids.sqlite3")
+    with pytest.raises(ValueError, match="video id"):
+        store.put_videos([Video("v" * length, "Bad", "ai", 0)])
+    with pytest.raises(ValueError, match="user_id"):
+        store.create_batch("u" * length, [])
+    assert store.videos() == []
+
+
+def test_legacy_database_with_nonconforming_ids_fails_loudly(tmp_path):
+    path = tmp_path / "legacy.sqlite3"
+    Store(path)
+    long_id = "v" * (MAX_ID_LENGTH + 1)
+    with sqlite3.connect(path) as con:
+        con.execute("INSERT INTO videos VALUES (?, 'Old', 'ai', 0)", (long_id,))
+    before = path.read_bytes()
+
+    with pytest.raises(IncompatibleCatalogError, match="1 video ID"):
+        Store(path)
+
+    with sqlite3.connect(path) as con:
+        assert con.execute("SELECT id FROM videos").fetchall() == [(long_id,)]
+    assert path.read_bytes() == before
+
+
+def test_reopening_keeps_data_in_wal_mode(tmp_path):
+    path = tmp_path / "reopen.sqlite3"
+    store = Store(path)
+    store.put_videos([Video("v1", "Example", "ai", 100)])
+    batch = store.create_batch("alice", rank(store.videos(), [], "alice"))
+    store.record_impressions(batch, "alice", ["v1"])
+
+    reopened = Store(path)
+
+    assert [event.action for event in reopened.events()] == ["impression"]
+    with sqlite3.connect(path) as con:
+        assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

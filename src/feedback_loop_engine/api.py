@@ -8,12 +8,13 @@ from typing import Annotated, Literal
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from feedback_loop_engine.engine import Store, default_db_path, rank
+from feedback_loop_engine.engine import MAX_ID_LENGTH, Store, default_db_path, rank
 
-# Bounded identifiers keep oversized payloads out of SQLite and the logs.
-UserId = Annotated[str, Field(min_length=1, max_length=128)]
-RequestId = Annotated[str, Field(min_length=1, max_length=64)]
-VideoId = Annotated[str, Field(min_length=1, max_length=128)]
+# Same ID contract as the Store (engine.MAX_ID_LENGTH): every video the Store can
+# hold, and so recommend, can also be sent back as an impression or feedback.
+UserId = Annotated[str, Field(min_length=1, max_length=MAX_ID_LENGTH)]
+RequestId = Annotated[str, Field(min_length=1, max_length=64)]  # server-issued UUIDs
+VideoId = Annotated[str, Field(min_length=1, max_length=MAX_ID_LENGTH)]
 
 
 class RecommendInput(BaseModel):

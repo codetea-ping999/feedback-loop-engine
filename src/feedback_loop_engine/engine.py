@@ -12,9 +12,28 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+MAX_ID_LENGTH = 128
+"""Shared limit for user and video IDs, enforced by both the Store and the HTTP API."""
+
 
 def default_db_path() -> str:
     return os.environ.get("FEEDBACK_LOOP_DB", "feedback_loop.sqlite3")
+
+
+def validate_id(value: str, field: str) -> str:
+    """Reject IDs the API could not accept back, instead of truncating them."""
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_ID_LENGTH:
+        raise ValueError(f"{field} must be a string of 1 to {MAX_ID_LENGTH} characters")
+    return value
+
+
+class IncompatibleCatalogError(RuntimeError):
+    """An existing database holds video IDs outside the ID contract.
+
+    Raised when the Store is opened, so the problem surfaces before any
+    recommendation is served. Nothing is modified: re-import those videos with
+    IDs of 1 to MAX_ID_LENGTH characters into a new database.
+    """
 
 
 @dataclass(frozen=True)
@@ -92,8 +111,18 @@ class Store:
                 CREATE INDEX IF NOT EXISTS ix_events_user ON events(user_id);
                 """
             )
+            invalid = con.execute(
+                "SELECT COUNT(*) FROM videos WHERE length(id) < 1 OR length(id) > ?",
+                (MAX_ID_LENGTH,),
+            ).fetchone()[0]
         finally:
             con.close()
+        if invalid:
+            raise IncompatibleCatalogError(
+                f"{self.db_path} has {invalid} video ID(s) outside 1-{MAX_ID_LENGTH} "
+                "characters; they could be recommended but never logged. The database was "
+                "not changed. Re-import those videos with conforming IDs into a new database."
+            )
 
     @contextmanager
     def _connect(self, *, immediate: bool = False):
@@ -118,6 +147,8 @@ class Store:
             con.close()
 
     def put_videos(self, videos: list[Video]) -> None:
+        for video in videos:
+            validate_id(video.id, "video id")
         with self._connect() as con:
             con.executemany(
                 "INSERT OR IGNORE INTO videos VALUES (?, ?, ?, ?)",
@@ -137,6 +168,7 @@ class Store:
         return [Event(**dict(row)) for row in rows]
 
     def create_batch(self, user_id: str, items: list[Recommendation]) -> str:
+        validate_id(user_id, "user_id")
         request_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as con:
