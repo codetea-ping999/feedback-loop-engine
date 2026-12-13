@@ -90,3 +90,32 @@ def test_temporal_evaluation_freezes_catalog_at_cutoff():
     assert result["evaluated_users"] == 1
     assert result["recall_at_k"] == 1
     assert result["catalog_coverage_at_k"] == 0.5
+
+
+def test_concurrent_conflicting_feedback_keeps_one_action(tmp_path):
+    import threading
+
+    for trial in range(10):
+        store = Store(tmp_path / f"race-{trial}.sqlite3")
+        store.put_videos([Video("v1", "Example", "ai", 100)])
+        batch = store.create_batch("alice", rank(store.videos(), [], "alice"))
+        store.record_impressions(batch, "alice", ["v1"])
+        barrier = threading.Barrier(2)
+        outcomes: list[object] = []
+
+        def submit(action: str) -> None:
+            barrier.wait()
+            try:
+                outcomes.append(store.record_feedback(batch, "alice", "v1", action))
+            except ValueError as exc:
+                outcomes.append(exc)
+
+        threads = [threading.Thread(target=submit, args=(a,)) for a in ("click", "skip")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        actions = [event.action for event in store.events() if event.action != "impression"]
+        assert len(actions) == 1
+        assert outcomes.count(True) == 1

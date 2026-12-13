@@ -9,6 +9,8 @@
 
 SQLite tables: `videos`, `batches`, `batch_items`, `events`. Foreign keys are on and uniqueness constraints support retry-safe writes. Database files are excluded from git.
 
+Impression and feedback writes take SQLite's write lock (`BEGIN IMMEDIATE`) before validating, so concurrent `click` and `skip` for one impression cannot both be stored. The database runs in WAL mode so recommendation reads are not blocked by a write. Importing `feedback_loop_engine.api` has no side effects; the default `app` (and its database) is created on first access.
+
 ## Baseline and evaluation
 
 Ranking: positive/negative category affinities + weighted global interactions + publication freshness; a category cap encourages variety and underfilled rankings are backfilled. Scores are deliberately interpretable, not probabilities. Consumed content is excluded.

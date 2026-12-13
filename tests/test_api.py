@@ -50,3 +50,29 @@ def test_demo_and_api_share_configured_database(tmp_path, monkeypatch):
     main()
 
     assert len(create_app(override).state.store.videos()) == 36
+
+
+def test_importing_api_does_not_create_database(tmp_path, monkeypatch):
+    import importlib
+
+    import feedback_loop_engine.api as api_module
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FEEDBACK_LOOP_DB", raising=False)
+    api_module = importlib.reload(api_module)
+    assert not list(tmp_path.iterdir())
+    assert api_module.app is api_module.app  # built lazily, then cached
+    assert (tmp_path / "feedback_loop.sqlite3").exists()
+
+
+def test_identifier_lengths_are_bounded(tmp_path):
+    client = TestClient(create_app(tmp_path / "limits.sqlite3"))
+    too_long = "x" * 129
+    assert client.post("/recommendations", json={"user_id": too_long}).status_code == 422
+    assert client.post(
+        "/impressions", json={"user_id": "ok", "request_id": "r", "video_ids": [too_long]}
+    ).status_code == 422
+    assert client.post(
+        "/feedback",
+        json={"user_id": "ok", "request_id": "r" * 65, "video_id": "v", "action": "click"},
+    ).status_code == 422

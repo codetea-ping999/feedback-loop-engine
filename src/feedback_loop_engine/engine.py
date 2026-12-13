@@ -51,7 +51,11 @@ class Store:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as con:
+        con = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            # WAL lets API readers proceed while a feedback write holds the lock.
+            # It must be set outside a transaction, so schema setup bypasses _connect.
+            con.execute("PRAGMA journal_mode = WAL")
             con.executescript(
                 """
                 PRAGMA foreign_keys = ON;
@@ -88,15 +92,28 @@ class Store:
                 CREATE INDEX IF NOT EXISTS ix_events_user ON events(user_id);
                 """
             )
+        finally:
+            con.close()
 
     @contextmanager
-    def _connect(self):
-        con = sqlite3.connect(self.db_path, timeout=10)
+    def _connect(self, *, immediate: bool = False):
+        """Yield a connection inside one transaction.
+
+        ``immediate=True`` takes SQLite's write lock before the first read, so a
+        validate-then-insert sequence (e.g. conflicting feedback checks) cannot
+        interleave with another writer between the check and the insert.
+        """
+        con = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         try:
             con.execute("PRAGMA foreign_keys = ON")
             con.row_factory = sqlite3.Row
-            with con:
+            con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
                 yield con
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            con.execute("COMMIT")
         finally:
             con.close()
 
@@ -133,7 +150,7 @@ class Store:
     def record_impressions(self, request_id: str, user_id: str, video_ids: list[str]) -> int:
         if not video_ids or len(video_ids) != len(set(video_ids)):
             raise ValueError("video_ids must be a non-empty list of unique video IDs")
-        with self._connect() as con:
+        with self._connect(immediate=True) as con:
             batch = con.execute(
                 "SELECT user_id FROM batches WHERE request_id=?", (request_id,)
             ).fetchone()
@@ -161,7 +178,7 @@ class Store:
     def record_feedback(self, request_id: str, user_id: str, video_id: str, action: str) -> bool:
         if action not in {"click", "like", "skip"}:
             raise ValueError("Action must be click, like, or skip")
-        with self._connect() as con:
+        with self._connect(immediate=True) as con:
             impression = con.execute(
                 """SELECT 1 FROM events WHERE request_id=? AND user_id=?
                 AND video_id=? AND action='impression'""",
