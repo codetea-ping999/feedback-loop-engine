@@ -189,16 +189,23 @@ def test_legacy_database_with_nonconforming_ids_fails_loudly(tmp_path):
     path = tmp_path / "legacy.sqlite3"
     Store(path)
     long_id = "v" * (MAX_ID_LENGTH + 1)
-    with sqlite3.connect(path) as con:
+    con = sqlite3.connect(path)
+    with con:
         con.execute("INSERT INTO videos VALUES (?, 'Old', 'ai', 0)", (long_id,))
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    con.close()  # every connection closed, so the main file holds all data
     before = path.read_bytes()
 
     with pytest.raises(IncompatibleCatalogError, match="1 video ID"):
         Store(path)
 
-    with sqlite3.connect(path) as con:
-        assert con.execute("SELECT id FROM videos").fetchall() == [(long_id,)]
+    # Compare bytes before opening another connection, whose close may checkpoint.
     assert path.read_bytes() == before
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("SELECT id FROM videos").fetchall() == [(long_id,)]
+    finally:
+        con.close()
 
 
 @pytest.mark.parametrize("bad_id", ["v" * (MAX_ID_LENGTH + 1), "\x00abc", ""])
