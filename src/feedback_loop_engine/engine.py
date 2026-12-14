@@ -52,6 +52,26 @@ def _enable_wal(con: sqlite3.Connection, attempts: int = 50) -> None:
             time.sleep(0.02 * (attempt + 1))
 
 
+def _count_nonconforming_video_ids(con: sqlite3.Connection) -> int:
+    """Count existing video IDs that break the ID contract, using reads only.
+
+    Checked in Python with validate_id, so opening applies exactly the rule that
+    put_videos and the API apply (SQLite's length() stops at NUL).
+    """
+    has_videos = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='videos'"
+    ).fetchone()
+    if has_videos is None:
+        return 0
+    invalid = 0
+    for (video_id,) in con.execute("SELECT id FROM videos"):
+        try:
+            validate_id(video_id, "video id")
+        except (TypeError, ValueError):
+            invalid += 1
+    return invalid
+
+
 class IncompatibleCatalogError(RuntimeError):
     """An existing database holds video IDs outside the ID contract.
 
@@ -97,6 +117,16 @@ class Store:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         con = sqlite3.connect(self.db_path, timeout=10)
         try:
+            # Inspect an existing catalog before any persistent change (journal
+            # mode, schema), so a rejected database is left exactly as it was.
+            invalid = _count_nonconforming_video_ids(con)
+            if invalid:
+                raise IncompatibleCatalogError(
+                    f"{self.db_path} has {invalid} video ID(s) outside the ID contract "
+                    f"(1-{MAX_ID_LENGTH} characters, no NUL); they could be recommended "
+                    "but never logged. The database was not changed. Re-import those "
+                    "videos with conforming IDs into a new database."
+                )
             # WAL lets API readers proceed while a feedback write holds the lock.
             # It must be set outside a transaction, so schema setup bypasses _connect.
             _enable_wal(con)
@@ -136,22 +166,8 @@ class Store:
                 CREATE INDEX IF NOT EXISTS ix_events_user ON events(user_id);
                 """
             )
-            # Checked in Python with validate_id, so opening applies exactly the
-            # rule that put_videos and the API apply (SQLite's length() differs).
-            invalid = 0
-            for (video_id,) in con.execute("SELECT id FROM videos"):
-                try:
-                    validate_id(video_id, "video id")
-                except ValueError:
-                    invalid += 1
         finally:
             con.close()
-        if invalid:
-            raise IncompatibleCatalogError(
-                f"{self.db_path} has {invalid} video ID(s) outside the ID contract "
-                f"(1-{MAX_ID_LENGTH} characters, no NUL); they could be recommended but never logged. The database was "
-                "not changed. Re-import those videos with conforming IDs into a new database."
-            )
 
     @contextmanager
     def _connect(self, *, immediate: bool = False):

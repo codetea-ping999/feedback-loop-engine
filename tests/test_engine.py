@@ -201,6 +201,58 @@ def test_legacy_database_with_nonconforming_ids_fails_loudly(tmp_path):
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("bad_id", ["v" * (MAX_ID_LENGTH + 1), "\x00abc", ""])
+def test_rejected_legacy_delete_mode_database_is_not_modified(tmp_path, bad_id):
+    # A Phase 1 style database that was never opened by this version: rollback
+    # journal (DELETE mode) and only the original videos table.
+    path = tmp_path / "phase1.sqlite3"
+    con = sqlite3.connect(path)
+    with con:
+        con.execute(
+            "CREATE TABLE videos (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+            "category TEXT NOT NULL, published_at REAL NOT NULL)"
+        )
+        con.execute("INSERT INTO videos VALUES (?, 'Old', 'ai', 0)", (bad_id,))
+    assert con.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    con.close()
+    before = path.read_bytes()
+
+    with pytest.raises(IncompatibleCatalogError, match="1 video ID"):
+        Store(path)
+
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["phase1.sqlite3"]  # no -wal/-shm
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert con.execute("SELECT id FROM videos").fetchall() == [(bad_id,)]
+        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master")}
+        assert "events" not in tables  # schema setup never ran
+    finally:
+        con.close()
+
+
+def test_conforming_legacy_delete_mode_database_is_upgraded(tmp_path):
+    path = tmp_path / "phase1.sqlite3"
+    con = sqlite3.connect(path)
+    with con:
+        con.execute(
+            "CREATE TABLE videos (id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+            "category TEXT NOT NULL, published_at REAL NOT NULL)"
+        )
+        con.execute("INSERT INTO videos VALUES ('v1', 'Old', 'ai', 0)")
+    con.close()
+
+    store = Store(path)
+
+    assert [video.id for video in store.videos()] == ["v1"]
+    con = sqlite3.connect(path)
+    try:
+        assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        con.close()
+
+
 def test_reopening_keeps_data_in_wal_mode(tmp_path):
     path = tmp_path / "reopen.sqlite3"
     store = Store(path)
