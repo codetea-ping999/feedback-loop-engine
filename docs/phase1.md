@@ -9,6 +9,20 @@
 
 SQLite tables: `videos`, `batches`, `batch_items`, `events`. Foreign keys are on and uniqueness constraints support retry-safe writes. Database files are excluded from git.
 
+Impression and feedback writes take SQLite's write lock (`BEGIN IMMEDIATE`) before validating, so concurrent `click` and `skip` for one impression cannot both be stored. The database runs in WAL mode so recommendation reads are not blocked by a write. Importing `feedback_loop_engine.api` has no side effects; the default `app` (and its database) is created on first access.
+
+### ID contract
+
+User and video IDs are 1 to 128 characters (`engine.MAX_ID_LENGTH`) and must not contain NUL (SQLite text functions stop at it). The Store and the HTTP API enforce the same limit, so every video that can be recommended can also be logged as an impression and feedback. IDs outside the limit are rejected with an explicit error; they are never truncated or silently dropped.
+
+- `Store.put_videos` and `Store.create_batch` raise `ValueError` for a non-conforming ID.
+- Opening a database that already holds a non-conforming video ID raises `IncompatibleCatalogError` with the count. The check uses reads only and runs before any persistent change (switching to WAL, creating tables), so a rejected database keeps its bytes, journal mode and data. Re-import those videos with conforming IDs into a new database.
+- The check covers the catalog as it is when the Store opens. It cannot stop an older version of this package, or another tool, from writing a non-conforming ID afterwards; stop other writers before upgrading, and such a row is reported the next time the Store opens.
+
+### Concurrency and backups
+
+WAL lets readers run while one writer commits; it does not allow two writers at once. Writers still queue on SQLite's lock (10 s busy timeout), and the database must stay on a local disk, not a network share. Existing databases switch to WAL the first time they are opened, keeping their data; the switch retries while another worker holds the lock, so several workers can start at once. While the database is open, back it up with SQLite's online backup (`sqlite3 feedback_loop.sqlite3 ".backup backup.sqlite3"` or Python's `Connection.backup`), not by copying the `.sqlite3` file alone, which can miss commits still in the `-wal` file.
+
 ## Baseline and evaluation
 
 Ranking: positive/negative category affinities + weighted global interactions + publication freshness; a category cap encourages variety and underfilled rankings are backfilled. Scores are deliberately interpretable, not probabilities. Consumed content is excluded.

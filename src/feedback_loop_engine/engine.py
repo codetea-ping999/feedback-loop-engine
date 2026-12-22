@@ -12,9 +12,73 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+MAX_ID_LENGTH = 128
+"""Shared limit for user and video IDs, enforced by both the Store and the HTTP API."""
+
 
 def default_db_path() -> str:
     return os.environ.get("FEEDBACK_LOOP_DB", "feedback_loop.sqlite3")
+
+
+def validate_id(value: str, field: str) -> str:
+    """Reject IDs the API could not accept back, instead of truncating them.
+
+    NUL is rejected too: SQLite's text functions stop at it, so such an ID would
+    be measured and compared differently inside and outside the database.
+    """
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_ID_LENGTH:
+        raise ValueError(f"{field} must be a string of 1 to {MAX_ID_LENGTH} characters")
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL characters")
+    return value
+
+
+def _enable_wal(con: sqlite3.Connection, attempts: int = 50) -> None:
+    """Switch to WAL, retrying while another process or thread holds the lock.
+
+    Changing the journal mode needs an exclusive lock and does not always wait
+    on the busy timeout, so several workers opening a new database at once can
+    otherwise fail with "database is locked".
+    """
+    for attempt in range(attempts):
+        try:
+            if con.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                return
+            con.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or attempt == attempts - 1:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def _count_nonconforming_video_ids(con: sqlite3.Connection) -> int:
+    """Count existing video IDs that break the ID contract, using reads only.
+
+    Checked in Python with validate_id, so opening applies exactly the rule that
+    put_videos and the API apply (SQLite's length() stops at NUL).
+    """
+    has_videos = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='videos'"
+    ).fetchone()
+    if has_videos is None:
+        return 0
+    invalid = 0
+    for (video_id,) in con.execute("SELECT id FROM videos"):
+        try:
+            validate_id(video_id, "video id")
+        except (TypeError, ValueError):
+            invalid += 1
+    return invalid
+
+
+class IncompatibleCatalogError(RuntimeError):
+    """An existing database holds video IDs outside the ID contract.
+
+    Raised when the Store is opened, so the problem surfaces before any
+    recommendation is served. Nothing is modified: re-import those videos with
+    IDs of 1 to MAX_ID_LENGTH characters into a new database.
+    """
 
 
 @dataclass(frozen=True)
@@ -51,7 +115,21 @@ class Store:
     def __init__(self, db_path: str | Path):
         self.db_path = str(db_path)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as con:
+        con = sqlite3.connect(self.db_path, timeout=10)
+        try:
+            # Inspect an existing catalog before any persistent change (journal
+            # mode, schema), so a rejected database is left exactly as it was.
+            invalid = _count_nonconforming_video_ids(con)
+            if invalid:
+                raise IncompatibleCatalogError(
+                    f"{self.db_path} has {invalid} video ID(s) outside the ID contract "
+                    f"(1-{MAX_ID_LENGTH} characters, no NUL); they could be recommended "
+                    "but never logged. The database was not changed. Re-import those "
+                    "videos with conforming IDs into a new database."
+                )
+            # WAL lets API readers proceed while a feedback write holds the lock.
+            # It must be set outside a transaction, so schema setup bypasses _connect.
+            _enable_wal(con)
             con.executescript(
                 """
                 PRAGMA foreign_keys = ON;
@@ -88,19 +166,34 @@ class Store:
                 CREATE INDEX IF NOT EXISTS ix_events_user ON events(user_id);
                 """
             )
+        finally:
+            con.close()
 
     @contextmanager
-    def _connect(self):
-        con = sqlite3.connect(self.db_path, timeout=10)
+    def _connect(self, *, immediate: bool = False):
+        """Yield a connection inside one transaction.
+
+        ``immediate=True`` takes SQLite's write lock before the first read, so a
+        validate-then-insert sequence (e.g. conflicting feedback checks) cannot
+        interleave with another writer between the check and the insert.
+        """
+        con = sqlite3.connect(self.db_path, timeout=10, isolation_level=None)
         try:
             con.execute("PRAGMA foreign_keys = ON")
             con.row_factory = sqlite3.Row
-            with con:
+            con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
                 yield con
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            con.execute("COMMIT")
         finally:
             con.close()
 
     def put_videos(self, videos: list[Video]) -> None:
+        for video in videos:
+            validate_id(video.id, "video id")
         with self._connect() as con:
             con.executemany(
                 "INSERT OR IGNORE INTO videos VALUES (?, ?, ?, ?)",
@@ -120,6 +213,7 @@ class Store:
         return [Event(**dict(row)) for row in rows]
 
     def create_batch(self, user_id: str, items: list[Recommendation]) -> str:
+        validate_id(user_id, "user_id")
         request_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as con:
@@ -133,7 +227,7 @@ class Store:
     def record_impressions(self, request_id: str, user_id: str, video_ids: list[str]) -> int:
         if not video_ids or len(video_ids) != len(set(video_ids)):
             raise ValueError("video_ids must be a non-empty list of unique video IDs")
-        with self._connect() as con:
+        with self._connect(immediate=True) as con:
             batch = con.execute(
                 "SELECT user_id FROM batches WHERE request_id=?", (request_id,)
             ).fetchone()
@@ -161,7 +255,7 @@ class Store:
     def record_feedback(self, request_id: str, user_id: str, video_id: str, action: str) -> bool:
         if action not in {"click", "like", "skip"}:
             raise ValueError("Action must be click, like, or skip")
-        with self._connect() as con:
+        with self._connect(immediate=True) as con:
             impression = con.execute(
                 """SELECT 1 FROM events WHERE request_id=? AND user_id=?
                 AND video_id=? AND action='impression'""",
