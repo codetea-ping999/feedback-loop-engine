@@ -23,6 +23,12 @@ User and video IDs are 1 to 128 characters (`engine.MAX_ID_LENGTH`) and must not
 
 WAL lets readers run while one writer commits; it does not allow two writers at once. Writers still queue on SQLite's lock (10 s busy timeout), and the database must stay on a local disk, not a network share. Existing databases switch to WAL the first time they are opened, keeping their data; the switch retries while another worker holds the lock, so several workers can start at once. While the database is open, back it up with SQLite's online backup (`sqlite3 feedback_loop.sqlite3 ".backup backup.sqlite3"` or Python's `Connection.backup`), not by copying the `.sqlite3` file alone, which can miss commits still in the `-wal` file.
 
+## Catalog and action weights (v0.2)
+
+Catalog entries are generic `Item`s (`id`, `title`, `category`, `published_at`); `Video` remains as an alias. Register or refresh them with `Store.upsert_items` or `PUT /items` (up to 500 per call). The whole call is validated first, so one bad entry rejects it without a partial write; existing history is kept when an item is updated. `GET /items` and the older `GET /videos` return the same list.
+
+Explicit actions stay `click`, `like` and `skip`. Integrations map their own actions onto them (for example a promote as `like`, a reuse or export as `click`, compared-but-not-chosen as `skip`) and can change how much each one counts with `action_weights` on `rank`, `evaluate_temporal` and `create_app`. Weights are fixed per deployment, not per request. An action whose weight is 0 is ignored entirely: it neither moves interests nor removes the item from later recommendations. `evaluate_temporal` applies the same weights to its split and labels: only positively weighted actions are positives, and only non-zero actions mark a training item as already seen.
+
 ## Baseline and evaluation
 
 Ranking: positive/negative category affinities + weighted global interactions + publication freshness; a category cap encourages variety and underfilled rankings are backfilled. Scores are deliberately interpretable, not probabilities. Consumed content is excluded.

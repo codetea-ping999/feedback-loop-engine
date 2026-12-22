@@ -7,7 +7,8 @@ A research-oriented recommendation baseline exploring personalized ranking, **ex
 - **Candidate ranking:** reproducible content-category preferences, global popularity and recency, with a diversity cap and deterministic tie-breaking.
 - **Exposure-aware logging:** recommendation requests are **not** counted as impressions. Record only items actually displayed, then clicks/likes/skips. SQLite persists requests, positions, impressions and feedback; duplicates are idempotent.
 - **Evaluation:** chronological global split with Recall@K, NDCG@K and catalog coverage. The synthetic dataset is for smoke tests, **not** a claim of real-world recommendation quality.
-- **CI:** pytest and Ruff on Python 3.11, 3.12 and 3.13.
+- **Catalog API:** generic items registered with `PUT /items` (validated, all-or-nothing upserts) and configurable action weights for integrations.
+- **CI:** pytest and Ruff on Python 3.10, 3.11, 3.12 and 3.13.
 
 ## Quick start
 
