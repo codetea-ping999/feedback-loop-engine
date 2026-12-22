@@ -10,6 +10,7 @@ from feedback_loop_engine.engine import (
     Item,
     Store,
     Video,
+    evaluate_temporal,
     rank,
     resolve_action_weights,
 )
@@ -113,3 +114,43 @@ def test_api_rejects_invalid_catalog_items(tmp_path, item):
 def test_api_rejects_unknown_weight_at_startup(tmp_path):
     with pytest.raises(ValueError, match="Unknown action"):
         create_app(tmp_path / "api.sqlite3", action_weights={"promote": 1})
+
+
+def _holdout_after_training_skip() -> tuple[list[Item], list[Event]]:
+    items = [Item("seen", "Seen", "ai", 0), Item("target", "Target", "ai", 0)]
+    events = [Event("alice", "seen", "click", t) for t in range(1, 5)]
+    events.append(Event("alice", "target", "skip", 2.5))
+    events.append(Event("alice", "target", "click", 5))
+    return items, events
+
+
+def test_evaluation_respects_zero_weight_skip():
+    items, events = _holdout_after_training_skip()
+    # Default: the training skip consumes "target", so nothing is left to evaluate.
+    with pytest.raises(ValueError, match="No unseen positive"):
+        evaluate_temporal(items, events, k=1)
+    # skip=0: the ranker ignores the skip, and so does the evaluator.
+    result = evaluate_temporal(items, events, k=1, action_weights={"skip": 0})
+    assert result["evaluated_users"] == 1
+    assert result["recall_at_k"] == 1
+
+
+def test_evaluation_ignores_zero_weight_positive_actions():
+    items = [Item(f"v{i}", "V", "ai", 0) for i in range(8)]
+    events = [Event("alice", f"v{i}", "click", i) for i in range(5)]
+    events += [Event("alice", f"v{i}", "like", 10 + i) for i in range(5, 8)]
+    default = evaluate_temporal(items, events, k=3)
+    no_likes = evaluate_temporal(items, events, k=3, action_weights={"like": 0})
+    # Default: 8 positives, cut after the 6th (the first like, at t=15).
+    assert default["cutoff_timestamp"] == 15
+    assert default["test_positive_events"] == 2
+    # like=0: only the 5 clicks count, so the cut falls after the 4th click
+    # and the single holdout positive is the last click, not a like.
+    assert no_likes["cutoff_timestamp"] == 3
+    assert no_likes["test_positive_events"] == 1
+
+
+def test_evaluation_rejects_unknown_weights():
+    items, events = _holdout_after_training_skip()
+    with pytest.raises(ValueError, match="Unknown action"):
+        evaluate_temporal(items, events, action_weights={"promote": 1})

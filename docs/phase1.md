@@ -27,7 +27,7 @@ WAL lets readers run while one writer commits; it does not allow two writers at 
 
 Catalog entries are generic `Item`s (`id`, `title`, `category`, `published_at`); `Video` remains as an alias. Register or refresh them with `Store.upsert_items` or `PUT /items` (up to 500 per call). The whole call is validated first, so one bad entry rejects it without a partial write; existing history is kept when an item is updated. `GET /items` and the older `GET /videos` return the same list.
 
-Explicit actions stay `click`, `like` and `skip`. Integrations map their own actions onto them (for example a promote as `like`, a reuse or export as `click`, compared-but-not-chosen as `skip`) and can change how much each one counts with `action_weights` on `rank`, `evaluate_temporal` and `create_app`. Weights are fixed per deployment, not per request. An action whose weight is 0 is ignored entirely: it neither moves interests nor removes the item from later recommendations.
+Explicit actions stay `click`, `like` and `skip`. Integrations map their own actions onto them (for example a promote as `like`, a reuse or export as `click`, compared-but-not-chosen as `skip`) and can change how much each one counts with `action_weights` on `rank`, `evaluate_temporal` and `create_app`. Weights are fixed per deployment, not per request. An action whose weight is 0 is ignored entirely: it neither moves interests nor removes the item from later recommendations. `evaluate_temporal` applies the same weights to its split and labels: only positively weighted actions are positives, and only non-zero actions mark a training item as already seen.
 
 ## Baseline and evaluation
 

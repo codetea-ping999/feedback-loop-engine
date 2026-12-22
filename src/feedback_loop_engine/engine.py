@@ -414,9 +414,16 @@ def evaluate_temporal(
     """Single global chronological split; use training events only for scoring.
 
     Holdout positives are observed interactions, not unbiased relevance labels.
+    ``action_weights`` applies to the split and the labels as well as the ranker:
+    only actions with a positive weight count as positives, and only actions
+    with a non-zero weight mark a training item as already seen, which matches
+    what ``rank`` treats as consumed.
     """
+    weights = resolve_action_weights(action_weights)
+    positive_actions = {action for action, weight in weights.items() if weight > 0}
+    consuming_actions = {action for action, weight in weights.items() if weight != 0}
     positives = sorted(
-        (event for event in events if event.action in {"click", "like"}),
+        (event for event in events if event.action in positive_actions),
         key=lambda event: event.occurred_at,
     )
     if len(positives) < 5:
@@ -428,7 +435,7 @@ def evaluate_temporal(
     test = [event for event in positives if event.occurred_at > cutoff]
     seen = defaultdict(set)
     for event in train:
-        if event.action in {"click", "like", "skip"}:
+        if event.action in consuming_actions:
             seen[event.user_id].add(event.video_id)
     relevant: dict[str, set[str]] = defaultdict(set)
     for event in test:
@@ -440,7 +447,7 @@ def evaluate_temporal(
     for user_id, truth in sorted(relevant.items()):
         if not truth:
             continue
-        predicted = rank(catalog, train, user_id, k=k, now=cutoff, action_weights=action_weights)
+        predicted = rank(catalog, train, user_id, k=k, now=cutoff, action_weights=weights)
         ids = [item.video_id for item in predicted]
         recommended.update(ids)
         recalls.append(len(set(ids) & truth) / len(truth))
