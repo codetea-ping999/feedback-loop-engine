@@ -1,5 +1,9 @@
 # feedback-loop-engine
 
+[日本語](README.ja.md)
+
+![Three candidates, one displayed video and one click. A global time cutoff separates training from evaluation.](docs/trace.svg)
+
 A research-oriented recommendation baseline exploring personalized ranking, **exposure-aware user feedback loops**, and honest offline evaluation.
 
 ## Phase 1 — runnable MVP
@@ -11,12 +15,28 @@ A research-oriented recommendation baseline exploring personalized ranking, **ex
 
 ## Quick start
 
+From a fresh checkout with Python 3.11+ (Bash), run the offline demo with the standard library alone.
+
 ```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\\Scripts\\activate
+git clone https://github.com/codetea-ping999/feedback-loop-engine.git
+cd feedback-loop-engine
+export PYTHONPATH=src
+export FEEDBACK_LOOP_DB="$PWD/feedback_loop.sqlite3"
+python3 -m feedback_loop_engine.demo seed
+python3 -m feedback_loop_engine.demo recommend --user user-0 --k 3
+python3 -m feedback_loop_engine.demo evaluate
+```
+
+A fresh seed inserts 36 fictional videos and logs 48 displays with actions. A populated catalog returns `inserted_videos: 0`. The preview prints three candidates without recording views. Evaluation uses the stored history and defaults to K=5.
+
+### Local API and development tools
+
+Continue in the same shell to share the database.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
 python -m pip install -e '.[dev]'
-python -m feedback_loop_engine.demo seed
-python -m feedback_loop_engine.demo evaluate
 uvicorn feedback_loop_engine.api:app --reload
 ```
 
@@ -26,17 +46,17 @@ Open `http://127.0.0.1:8000/docs` to use the API. The database is local `feedbac
 
 ```bash
 # 1. Request a ranked batch. Copy its request_id and a video_id.
-curl -sS -X POST http://127.0.0.1:8000/recommendations \\
+curl -sS -X POST http://127.0.0.1:8000/recommendations \
   -H 'Content-Type: application/json' -d '{"user_id":"alice","k":5}'
 
 # 2. When the UI has actually rendered the item, submit an impression.
-curl -sS -X POST http://127.0.0.1:8000/impressions \\
-  -H 'Content-Type: application/json' \\
+curl -sS -X POST http://127.0.0.1:8000/impressions \
+  -H 'Content-Type: application/json' \
   -d '{"user_id":"alice","request_id":"<request_id>","video_ids":["<video_id>"]}'
 
 # 3. Record an observed action for that same impression.
-curl -sS -X POST http://127.0.0.1:8000/feedback \\
-  -H 'Content-Type: application/json' \\
+curl -sS -X POST http://127.0.0.1:8000/feedback \
+  -H 'Content-Type: application/json' \
   -d '{"user_id":"alice","request_id":"<request_id>","video_id":"<video_id>","action":"click"}'
 ```
 
@@ -50,6 +70,8 @@ pytest -q
 ```
 
 ## Research limitations
+
+Evaluation requires at least five clicks or likes. The global cutoff comes from the first 80% of positives (rounded down). Scoring uses only events and videos available by then. Later clicks and likes count toward relevance only for eligible videos the user had not already clicked, liked or skipped.
 
 - **Offline labels are observational.** Interactions are biased by what was previously shown; Recall/NDCG are diagnostic, not causal estimates of satisfaction. No IPS or online A/B test yet.
 - **No learned neural model yet.** Two-Tower, FAISS and multi-task ranking are subsequent phases. Feedback updates rankings on the next request without retraining a model.
